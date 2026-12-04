@@ -103,9 +103,14 @@ def official_cost(u):
             + (u.get("cache_read_input_tokens", 0) or 0) * p["cache_read"]) / 1e6
 
 
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
+
+
 def headers_for(site):
     return {"x-api-key": site.key, "Authorization": "Bearer " + site.key,
-            "anthropic-version": "2023-06-01", "content-type": "application/json"}
+            "anthropic-version": "2023-06-01", "content-type": "application/json",
+            "User-Agent": UA}
 
 
 def http_json(site, method, path, body=None, timeout=60):
@@ -208,6 +213,24 @@ def balance(site):
     if st == 200 and isinstance(j.get("total_usage"), (int, float)):
         return j["total_usage"] / site.balance_divisor
     return None
+
+
+def settle_used(site, before, timeout=25.0, stable=2.5, quiet=6.0):
+    """等用量接口结算完，返回结算后的已用额度。
+
+    中转站通常先预扣、后结算，读早了会拿到预扣值。这里一直读到「最后一次变化之后
+    又有 stable 秒没再变」为止；若一直没变化（站点不计费或接口滞后），quiet 秒后放弃。
+    """
+    t0 = last = time.time()
+    val, seen_change = before, False
+    while True:
+        time.sleep(0.5)
+        cur = balance(site)
+        if cur is not None and abs(cur - val) > 1e-9:
+            val, last, seen_change = cur, time.time(), True
+        idle = time.time() - last
+        if idle >= (stable if seen_change else quiet) or time.time() - t0 >= timeout:
+            return val
 
 
 # =====================================================================
@@ -634,7 +657,150 @@ def t_cache(site, args):
 
 
 # =====================================================================
-# 测试 8：longconv 长对话（每轮追加一章，问之前某章的编号）
+# 测试 8：cachebill 缓存计费对账（差分用量接口，实测每档 token 的真实单价）
+# =====================================================================
+def unit_price(charge, tokens):
+    """每 token 实付额度。"""
+    if charge is None or not tokens:
+        return None
+    return charge / tokens
+
+
+def baseline_quiet(site, samples=3, gap=1.5):
+    """测试开始前先确认用量接口是安静的：同一个 key 上还有别的程序在花钱时，差额全是别人的。
+
+    返回 (起始值, 是否安静, 变化量)；不安静时调用方应把结论标成不可信，而不是给出比值。
+    """
+    a = balance(site)
+    if a is None:
+        return None, False, None
+    vals = [a]
+    for _ in range(samples - 1):
+        time.sleep(gap)
+        v = balance(site)
+        if v is None:
+            return a, False, None
+        vals.append(v)
+    drift = max(vals) - min(vals)
+    return a, drift <= 1e-9, drift
+
+
+def minus_output(charge, u, p_in, p_out):
+    """扣掉同一请求里输入和输出那部分花费，剩下的才是缓存那档的价钱。"""
+    if charge is None:
+        return None
+    rest = charge - (u.get("input_tokens", 0) or 0) * p_in - (u.get("output_tokens", 0) or 0) * p_out
+    return rest if rest > 0 else 0.0
+
+
+def t_cachebill(site, args):
+    """同一个文档发四次，每次前后各读一次用量接口。
+
+    R0 不设缓存 → 输入价；R1 设缓存首次 → 写入价；R2/R3 同一个请求 → 读取价。
+    四次的差值得出「读/输入」「写/输入」的实付单价比，官方值分别是 0.05 和 1.25。
+    usage 字段可以伪造，账单不能——所以这条比 hit% 更难糊弄。
+    """
+    if not site.balance_path:
+        return dict(summary={"计费对账": "未配置 balance_path，跳过"}, detail=dict(rows=[], prices={}, reliable=False),
+                    notes=["cachebill 靠差分用量接口对账，config 里 balance_path 为 null 时无法测"])
+    if balance(site) is None:
+        return dict(summary={"计费对账": "用量接口不可读，跳过"}, detail=dict(rows=[], prices={}, reliable=False),
+                    notes=[f"GET {site.balance_path} 没有返回 total_usage（站点不是 new-api/one-api 系，或这个 key 没权限）"])
+    _, quiet, drift = baseline_quiet(site)
+    if not quiet:
+        d = f"{drift:.4g}" if drift is not None else "读数中断"
+        return dict(summary={"计费对账": f"用量接口不安静（{d} 单位在变），对账跳过"},
+                    detail=dict(rows=[], prices={}, reliable=False),
+                    notes=["这个 key 上还有别的程序在花钱，逐请求差额量不准；换一个没人共用的 key 再测。"])
+    words = max(900, args.doc_words // 2)
+    doc = f"[bill-{RUN_NONCE}] " + filler(words, sum(map(ord, "bill")) + run_seed())
+    q = "Reply with exactly: OK"
+
+    def body(cache):
+        blk = {"type": "text", "text": "Reference document:\n" + doc}
+        if cache:
+            blk["cache_control"] = {"type": "ephemeral"}
+        return dict(max_tokens=8, output_config=LOW, system=[blk], messages=[{"role": "user", "content": q}])
+
+    plan = [("R0 不设缓存（量输入价）", body(False)),
+            ("R1 设缓存·首次（量写入价）", body(True)),
+            ("R2 同请求第二次（量读取价）", body(True)),
+            ("R3 同请求第三次（复核）", body(True))]
+    rows = []
+    for name, b in plan:
+        before = balance(site)
+        r = call(site, b)
+        after = settle_used(site, before)
+        u = r["usage"]
+        charge = (after - before) if (before is not None and after is not None) else None
+        rows.append(dict(name=name, ok=r["ok"], ctx=u_ctx(u), input=u.get("input_tokens") or 0,
+                         write=u.get("cache_creation_input_tokens") or 0, read=u.get("cache_read_input_tokens") or 0,
+                         output=u.get("output_tokens") or 0, charge=charge, official=r["cost_official"],
+                         mult=(charge / r["cost_official"]) if (charge is not None and r["cost_official"] > 1e-9) else None,
+                         error=r["error"]))
+        log(f"[{site.name}] cachebill {name[:2]} {u_short(r)} 扣费={charge} 官方价=${r['cost_official']:.4f}"
+            + (f" ERR {str(r['error'])[:80]}" if r["error"] else ""))
+
+    r0, r1, r2, r3 = rows
+    p = CFG["price_per_mtok"]
+    # 一个请求的扣费 = 输入×p_in + 输出×p_out，输出价与输入价的比是官方的固定倍数（站点倍率同时放大两者），
+    # 所以把输出按官方比例折成输入 token 再算单价，才能把输出的钱从 R0 里剔干净。
+    out_ratio = p["output"] / p["input"]
+    p_in = unit_price(r0["charge"], r0["input"] + r0["output"] * out_ratio) if r0["charge"] is not None else None
+    p_out = p_in * out_ratio if p_in else None
+    w_charge = minus_output(r1["charge"], {"input_tokens": r1["input"], "output_tokens": r1["output"]}, p_in, p_out) if p_in else r1["charge"]
+    p_w = unit_price(w_charge, r1["write"])
+    # R2/R3 里取第一个真的读到缓存的那次量读价：有的站第二次仍在重写缓存，第三次才命中。
+    rd = next((x for x in (r2, r3) if x["read"] and x["charge"] is not None and x["charge"] > 0), r2)
+    r_charge = minus_output(rd["charge"], {"input_tokens": rd["input"], "output_tokens": rd["output"]}, p_in, p_out) if p_in else rd["charge"]
+    p_r = unit_price(r_charge, rd["read"])
+
+    s, notes = {}, []
+    mults = [r["mult"] for r in rows if r["mult"] is not None]
+    s["本次综合倍率"] = f"{statistics.median(mults):.2f}" if mults else "-"
+    if p_in and p_r:
+        ratio = p_r / p_in
+        s["读/输入 实付单价比"] = f"{ratio:.3f}（官方 0.05）"
+    else:
+        ratio = None
+        s["读/输入 实付单价比"] = "-"
+    if p_in and p_w:
+        wratio = p_w / p_in
+        s["写/输入 实付单价比"] = f"{wratio:.2f}（官方 1.25，1h 写入是 2.0）"
+    else:
+        wratio = None
+        s["写/输入 实付单价比"] = "-"
+    s["cache_read 相对实际内容"] = (f"{rd['read'] / r0['input']:.2f}×" if r0["input"] and rd["read"] else "-")
+    s["不设缓存时的写入/读取"] = "无（正常）" if not (r0["write"] or r0["read"]) else f"write={r0['write']} read={r0['read']}（被自动注入缓存）"
+    r3_charge = minus_output(r3["charge"], {"input_tokens": r3["input"], "output_tokens": r3["output"]}, p_in, p_out) if p_in else r3["charge"]
+    s["第三次读取价复核"] = (f"{unit_price(r3_charge, r3['read']) / p_in:.3f}" if (p_in and r3["read"] and r3["charge"] is not None) else "-")
+    for r in rows:
+        notes.append(f"{r['name']}: ctx={r['ctx']:,} in={r['input']} write={r['write']} read={r['read']} "
+                     f"扣费={r['charge']} 官方价=${r['official']:.4f} 倍率={('%.2f' % r['mult']) if r['mult'] is not None else '-'}"
+                     + ("" if r["ok"] else f" ERR {str(r['error'])[:120]}"))
+    # 预扣、批量结算、别的程序同时在花钱，都会让某一次的差值变成离谱的数。宁可说测不准，也不给错价比。
+    bad = [r["name"][:2] for r in rows if r["charge"] is not None and r["charge"] < 0]
+    reliable = not bad
+    if bad:
+        notes.append("⚠ " + "、".join(bad) + " 的扣费差值是负数：接口在请求之前就把别的消耗算了进来（预扣，或别人共用这个 key），本次对账不可信")
+    # R2/R3 是同一条请求：token 完全相同而扣费差出 15% 以上，说明差值里混进了别人的消耗。
+    same = [(r2[k], r3[k]) for k in ("input", "write", "read", "output") if r2[k] != r3[k]] == []
+    gap = None
+    if same and r2["charge"] and r3["charge"] and min(r2["charge"], r3["charge"]) > 0:
+        gap = abs(r2["charge"] - r3["charge"]) / max(r2["charge"], r3["charge"])
+    if gap is not None and gap > 0.15:
+        reliable = False
+        notes.append(f"⚠ 同一条请求（上报的 token 完全相同）两次扣费差 {gap:.0%}：差值里混进了别的消耗，本次对账不可信")
+    if r1["write"] and r0["input"] and r1["write"] < r0["input"] * 0.8:
+        notes.append("⚠ R1 的写入 token 明显少于 R0 的输入：这段文档可能已被别人（同一缓存池）写过，写入价这次没量准")
+    return dict(summary=s, notes=notes,
+                detail=dict(rows=rows, prices=dict(input=p_in, write=p_w, read=p_r,
+                                                   read_over_input=ratio, write_over_input=wratio),
+                            reliable=reliable))
+
+
+# =====================================================================
+# 测试 9：longconv 长对话（每轮追加一章，问之前某章的编号）
 # =====================================================================
 def t_longconv(site, args):
     seed, msgs, rows, misses = run_seed() + 7, [], [], 0
@@ -689,7 +855,7 @@ def t_longconv(site, args):
 
 
 # =====================================================================
-# 测试 9：boundary 阈值两侧对照（召回 + 推理 + 速度 + 跨阈值缓存）
+# 测试 10：boundary 阈值两侧对照（召回 + 推理 + 速度 + 跨阈值缓存）
 # =====================================================================
 MATH = ("M1) How many 10-digit numbers use each digit 0-9 exactly once (no leading zero) and are divisible by 11?\n"
         "M2) How many permutations p of {0..7} satisfy p(i) != i and p(i) != (i+1) mod 8 for all i?\n"
@@ -770,7 +936,7 @@ def t_boundary(site, args):
 
 
 # =====================================================================
-# 测试 10：trunc 截断检测（让模型列出能看到的所有章节）
+# 测试 11：trunc 截断检测（让模型列出能看到的所有章节）
 # =====================================================================
 TRUNC_Q = ("\n\nThe document above was supposed to contain consecutive chapters, each starting with a header line like "
            "`=== Chapter k ===` and each containing one FACT line with a vault code. Carefully scan the ENTIRE document.\n"
@@ -823,13 +989,14 @@ TESTS = {
     "speed": (t_speed, 0.15, "首字延迟、生成速度、并发"),
     "longout": (t_longout, 0.65, "长输出完整性 + 输入 token 虚增检测"),
     "cache": (t_cache, 0.35, "5 种缓存写法的命中率、TTL、是否自动注入缓存"),
+    "cachebill": (t_cachebill, 0.05, "缓存计费对账：差分用量接口，实测缓存读/写的真实单价与 token 虚增"),
     "longconv": (t_longconv, 4.0, "长对话（默认 20 轮到约 39 万 token）：召回、缓存、暂停后 TTL"),
     "boundary": (t_boundary, 3.3, "阈值（默认 20 万）两侧对照：召回/推理/速度/跨阈值缓存"),
     "trunc": (t_trunc, 1.5, "截断检测：约 1.5 倍阈值的请求，让模型列出能看到的所有章节"),
 }
-LIGHT = ["probe", "auth", "iq", "effort", "speed", "longout", "cache"]
+LIGHT = ["probe", "auth", "iq", "effort", "speed", "longout", "cache", "cachebill"]
 HEAVY = ["longconv", "boundary", "trunc"]
-CHECK = ["probe", "auth", "iq", "cache", "trunc"]   # 掺水体检：最便宜的决定性组合（trunc 自动带对照）
+CHECK = ["probe", "auth", "iq", "cache", "cachebill", "trunc"]   # 掺水体检：最便宜的决定性组合（trunc 自动带对照）
 
 
 def render(name, results, sites):
@@ -939,6 +1106,41 @@ def _flags(name, data, site_names_fp=None):
         out.append(("没设缓存不偷按写入价收", OK if "正常" in e else BAD, e))
         z = [k for k in ("A 固定system+换问题", "B 用户消息首块+换问题", "D 多轮对话(自动缓存)") if s.get(k) == "命中率 0%"]
         out.append(("缓存真的命中", OK if not z else WARN, "A/B/D 均有命中" if not z else "0% 命中: " + "、".join(z)))
+    elif name == "cachebill":
+        pr = d.get("prices") or {}
+        if not pr:
+            out.append(("缓存计费对账", NA, s.get("计费对账", "跳过")))
+            return out
+        rr, wr = pr.get("read_over_input"), pr.get("write_over_input")
+        if d.get("reliable") is False:
+            out.append(("缓存计费对账", WARN, "用量接口在测试期间被别的请求推动，本次差值不可信（换一个没人共用的 key 重测）"))
+            return out
+        if rr is None:
+            out.append(("缓存读按缓存价计费（输入价的 1/20）", NA, "没量到（R0/R2 扣费或 token 为 0）"))
+        elif 0.025 <= rr <= 0.09:
+            out.append(("缓存读按缓存价计费（输入价的 1/20）", OK, f"读/输入 实付单价比 {rr:.3f}（官方 0.05）"))
+        elif rr > 0.09:
+            out.append(("缓存读按缓存价计费（输入价的 1/20）", BAD,
+                        f"读/输入 实付单价比 {rr:.3f}，缓存读被多收约 {rr / 0.05:.1f} 倍"))
+        else:
+            out.append(("缓存读按缓存价计费（输入价的 1/20）", WARN,
+                        f"读/输入 实付单价比 {rr:.3f}，比官方还便宜；上报的 cache_read 为实际内容的 {s.get('cache_read 相对实际内容')}"))
+        if wr is None:
+            out.append(("缓存写按写入价计费（输入价的 1.25）", NA, "没量到（R1 写入 token 为 0）"))
+        elif 1.0 <= wr <= 1.55:
+            out.append(("缓存写按写入价计费（输入价的 1.25）", OK, f"写/输入 实付单价比 {wr:.2f}"))
+        elif wr > 1.55:
+            out.append(("缓存写按写入价计费（输入价的 1.25）", BAD, f"写/输入 实付单价比 {wr:.2f}，疑似按 1h 写入价或更高收"))
+        else:
+            out.append(("缓存写按写入价计费（输入价的 1.25）", WARN, f"写/输入 实付单价比 {wr:.2f}，比官方便宜"))
+        e = s.get("不设缓存时的写入/读取", "")
+        out.append(("不设缓存不额外收费", OK if "正常" in e else BAD, e or "-"))
+        try:
+            x = float(str(s.get("cache_read 相对实际内容", "")).rstrip("×"))
+        except ValueError:
+            x = None
+        if x is not None:
+            out.append(("上报的 cache_read 不虚增", OK if x <= 1.5 else WARN, f"实际内容的 {x:.2f}×"))
     elif name == "longconv":
         rows = d if isinstance(d, list) else []
         th = CFG.get("_threshold", 200000)
@@ -1008,7 +1210,14 @@ def write_verdict(all_results, sites):
     for n in names:
         bad = sum(1 for _, lv, _ in per[n] if lv == BAD)
         warn = sum(1 for _, lv, _ in per[n] if lv == WARN)
-        md.append(f"- **{n}**：" + ("全部通过" if not bad and not warn else f"{bad} 项实锤异常，{warn} 项可疑"))
+        na = sum(1 for _, lv, _ in per[n] if lv == NA)
+        judged = len(per[n]) - na
+        # 全跳过的时候别说“全部通过”：没有证据，不等于没问题。
+        if judged <= 0:
+            md.append(f"- **{n}**：{na} 项没有结论（跳过）")
+        else:
+            tail = f"；另有 {na} 项跳过" if na else ""
+            md.append(f"- **{n}**：" + ("全部通过" if not bad and not warn else f"{bad} 项实锤异常，{warn} 项可疑") + tail)
     md += ["", "> 说明：usage/model 字段都能被中转站改写，所以结论以模型行为（推理、召回、能否看见内容）为准，账单只作辅助。"]
     p = os.path.join(OUTDIR, "verdict.md")
     with open(p, "w", encoding="utf-8") as f:
@@ -1033,7 +1242,7 @@ def main():
     g.add_argument("--runs", type=int, default=3, help="speed 顺序测试次数")
     g.add_argument("--concurrency", type=int, default=8, help="speed 并发数")
     g.add_argument("--sizes", default="520,780,1500", help="longout 行数列表")
-    g.add_argument("--doc-words", type=int, default=4000, help="cache 文档词数（4000 词约 1 万 token）")
+    g.add_argument("--doc-words", type=int, default=4000, help="cache 的文档词数，cachebill 取它的一半（4000 词约 1 万 token）")
     g.add_argument("--threshold", type=int, default=200000, help="长上下文怀疑阈值（token），影响 longconv/boundary/trunc")
     g.add_argument("--chapter-words", type=int, default=8000, help="每章词数（8000 词约 1.94 万 token）")
     g.add_argument("--turns", type=int, default=20, help="longconv 轮数")
