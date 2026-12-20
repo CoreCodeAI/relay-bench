@@ -20,6 +20,7 @@ python3 relay_bench.py check -y      # 每站大约 $3（按官方价算）
 ```
 relay-bench/
 ├── relay_bench.py         # 主脚本（只依赖 Python 标准库，不用 pip 安装任何东西）
+├── route_probe.py         # GPT 中转诱饵分流 / 混池检测（Responses API，见第十节）
 ├── config.example.json    # 配置模板
 ├── README.md              # 本文件
 ├── .gitignore             # 忽略 config.json 和 results/，防止 key 和结果被误提交
@@ -322,3 +323,33 @@ python3 relay_bench.py longconv --turns 10 --pause 0                 # 短一点
    - **和别的程序共用一个 key**：`cachebill` 的差额会被别人的用量污染，跑的时候让这个 key 安静下来。
 7. **Cloudflare 前置**：脚本带浏览器 `User-Agent`，否则 `Python-urllib` 会被 1010 误拦。
 8. 每次运行会生成随机标识写进缓存类测试的文本，所以重复运行不会被上一次的缓存影响。
+
+---
+
+## 十、GPT 中转：诱饵分流与混池（route_probe.py）
+
+`relay_bench.py` 只测 Anthropic Messages API。GPT 中转另有一种掺水：一个分组背后接好几条上游，评测常用的题（画鹈鹕骑自行车的 SVG 之类）走好池子，日常请求走便宜池子，只跑测活题永远测不出来。`route_probe.py` 专测这个，走 OpenAI Responses API（`POST /v1/responses`），同样只依赖标准库。
+
+```bash
+export ROUTE_KEY=sk-...
+python3 route_probe.py --base https://relay.example.com --models gpt-6.2-sol,gpt-6.3-astra --rounds 3
+python3 route_probe.py --config route.json         # 多个分组并排：{"models":[...],"sites":[{"name","base_url","api_key_env"}]}
+python3 route_probe.py --report results/route-xxx/raw.jsonl   # 不发请求，用已有结果重出结论
+```
+
+每个模型 6 道题 × 轮数：2 道诱饵题（鹈鹕 SVG、极简 SVG），4 道有标准答案的日常题（计数、鸡兔同笼、写代码、识图）。每条请求按上游返回的两样东西归到一个池子：
+
+- `service_tier`（`default` / `auto` / ...）；
+- 上游额外塞进去的 token：优先读 `usage.attribution.request_fields.instructions.input_tokens`，没有这个字段时用 `input_tokens` 减去不到 100 token 的题面估算。
+
+结果在 `results/route-<时间戳>/`：`raw.jsonl` 是每条请求的指纹和回答，`verdict.md` 是结论表。判读：
+
+| 结论 | 条件 |
+|---|---|
+| ❌ 诱饵分流 | 诱饵题集中落在某个池子，日常题不落在那里：Fisher 精确检验 p < 0.01，且比例差超过 50 个百分点 |
+| ⚠️ 诱饵倾向 | p < 0.01，但比例差不到 50 个百分点：诱饵更常落在某个池，日常题也会落进去 |
+| ⚠️ 混池 | 请求落在多个池子，但和是不是诱饵题无关 |
+| ❌ 输入膨胀 | 不到 100 token 的请求报了上万输入 token，并按此计费 |
+| ❌ usage 放大 | `input_tokens` 大于上游自己 attribution 合计的 1.2 倍 |
+
+一轮 2 个模型 × 3 轮共 36 条请求，按官方价不到 $0.5。池子的分布会随上游负载变化，一次没测出分流不代表没有，结论以多轮、多个时段为准。
