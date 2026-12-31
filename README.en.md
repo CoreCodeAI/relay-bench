@@ -107,7 +107,7 @@ A result is scored only when there is something to score. If requests fail, the 
 | Recall in a long conversation | `longconv_recall` | ❌ if recall above the threshold is over 20 points lower than below it. Needs 3 turns on each side and at least 80% recall below |
 | Passages found on both sides of the threshold | `boundary_found` | ❌ if the model answers `NOTFOUND` |
 | Nothing missing from a long prompt | `trunc_long`, `trunc_control` | ❌ if two or more chapters are missing, or one is and the model mentions a `[...]` marker. ⚠️ for one missing chapter or a wrong code |
-| Same rate across tests | `rate` | ⚠️ if the highest rate is 1.3 times the lowest or more |
+| Same rate across tests | `rate` | ⚠️ if the highest rate is 1.3 times the lowest or more. Tests where an answer broke off are left out: the relay may have charged for it |
 
 **A ❌ is not proof of fraud.** It means this result was outside the limit in the table. Before you accuse anyone, read the raw responses in the JSON files, run the test again at another time, and compare with another relay.
 
@@ -210,7 +210,7 @@ Each model is judged on its own, and `verdict.json` holds the same results for p
 python3 -m unittest discover tests
 ```
 
-The tests start a pretend relay on your machine. They use no network and cost nothing, and take about half a minute. They check that an honest relay passes, that relays with a known problem (a cut prompt, reads billed at the input price, a hidden prompt and others) are caught, and that failures and rejections give no conclusion. To try the scripts by hand, run `python3 tests/mock_relay.py` and put the address it prints in `config.json`.
+The tests start a pretend relay on your machine. They use no network, cost nothing and take a few seconds. They check that an honest relay passes, that relays with a known problem (a cut prompt, reads billed at the input price, a hidden prompt and others) are caught, and that failures and rejections give no conclusion. To try the scripts by hand, run `python3 tests/mock_relay.py` and put the address it prints in `config.json`.
 
 ## Published measurements
 

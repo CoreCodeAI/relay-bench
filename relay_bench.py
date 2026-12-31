@@ -145,6 +145,7 @@ class Site:
         self.balance_path = d.get("balance_path", cfg.get("balance_path", "/v1/dashboard/billing/usage"))
         self.balance_divisor = d.get("balance_divisor", cfg.get("balance_divisor", 100))
         self.spent = 0.0
+        self.lost = 0     # 没收完整的回答数：站点可能已经扣费，但 usage 没有传回来
         self.lock = threading.Lock()
 
 
@@ -293,6 +294,7 @@ def call(site, body, timeout=900):
     res["thinking_tokens"] = (res["usage"].get("output_tokens_details") or {}).get("thinking_tokens")
     with site.lock:
         site.spent += res["cost_official"]
+        site.lost += res["status"] in (None, 200) and not (res["ok"] and res["stop_reason"])
     return res
 
 
@@ -895,8 +897,11 @@ def t_cachebill(site, args):
                     T(f"GET {site.balance_path} 没有返回 total_usage（站点不是 new-api/one-api 系，或这个 key 没权限）",
                       f"GET {site.balance_path} did not return total_usage (not a new-api or one-api relay, or this key lacks permission)"))
     _, quiet, drift = baseline_quiet(site)
+    if drift is None:
+        return skip("no_usage_endpoint", "用量接口有一次没读到", "the usage endpoint failed to answer once",
+                    T(f"GET {site.balance_path} 先读到了，后来又失败；重跑一次即可", f"GET {site.balance_path} worked, then failed. Run the test again"))
     if not quiet:
-        d = f"{drift:.4g}" if drift is not None else "?"
+        d = f"{drift:.4g}"
         return skip("usage_moving", f"用量接口不安静（{d} 单位在变）", f"the usage reading is still moving (by {d} units)",
                     T("这个 key 上还有别的程序在花钱，逐请求差额量不准；换一个没人共用的 key 再测。",
                       "Something else is spending on this key, so single requests cannot be priced. Use a key nothing else shares."))
@@ -1265,7 +1270,7 @@ def run_test(name, sites, args):
     results = {}
 
     def one(site):
-        b0, s0, t0 = balance(site), site.spent, time.time()
+        b0, s0, l0, t0 = balance(site), site.spent, site.lost, time.time()
         err = code = None
         try:
             data = fn(site, args)
@@ -1278,7 +1283,7 @@ def run_test(name, sites, args):
         b1 = balance(site)
         results[site.name] = dict(data=data, official=site.spent - s0,
                                   charged=(b1 - b0) if (b0 is not None and b1 is not None) else None,
-                                  seconds=time.time() - t0, error=err, error_code=code)
+                                  seconds=time.time() - t0, error=err, error_code=code, lost=site.lost - l0)
     log(T(f"\n>>> 开始测试 {name}：{TESTS[name][2]}", f"\n>>> Running {name}: {TESTS[name][2].en}"))
     ths = [threading.Thread(target=one, args=(s,)) for s in sites]
     [t.start() for t in ths]
@@ -1588,7 +1593,8 @@ def judge(all_results, sites, args):
                 rows.append(none(t, T(f"{t} 测试", f"{t} test"), r["error_code"], r["error"] if r["error_code"] == "budget" else T("测试中途出错", "the test hit an error")))
                 continue
             rows += CHECKS[t](r["data"]["detail"], s.model, args)
-            if r["charged"] is not None and r["official"] > 0.05 and official_price(s.model):
+            # 有回答没收完整时，扣费和 usage 对不上，这项测试不参与比较。
+            if r["charged"] is not None and not r["lost"] and r["official"] > 0.05 and official_price(s.model):
                 rates.append((t, r["charged"] / r["official"]))
         out[s.name] = rows + ([rate_check(rates)] if rates else [])
     return out

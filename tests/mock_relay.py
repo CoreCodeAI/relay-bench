@@ -39,6 +39,8 @@ BEHAVIOURS = {
     "grows": dict(input_per_output=1),                 # input tokens grow with the output
     "no_usage_endpoint": dict(no_usage_endpoint=True),
     "refuses": dict(refuses=True),
+    "breaks_off": dict(break_above_lines=5000),           # charges for the longest answer, then drops the connection
+    "usage_drops_out": dict(usage_fails_after=2),      # the usage endpoint works twice, then fails
     # OpenAI Responses API, for route_probe.py
     "gpt_split": dict(tier=lambda model, bait, i: "priority" if bait else "default"),
     "gpt_mixed": dict(tier=lambda model, bait, i: ("default", "auto")[i % 2]),
@@ -118,6 +120,13 @@ def answer(q, seen, size, how):
     return "OK"
 
 
+class Server(ThreadingHTTPServer):
+    # The default queue holds 5 connections. The tools open many at once, and the system resets the ones
+    # that do not fit, so an honest relay would seem to drop requests.
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -138,6 +147,10 @@ class Handler(BaseHTTPRequestHandler):
         if how.get("status"):
             return self.send_json(how["status"], {"error": "down"})
         if "billing/usage" in self.path and not how.get("no_usage_endpoint"):
+            with self.server.lock:
+                n = self.server.count[relay] = self.server.count.get(relay, 0) + 1
+            if n > how.get("usage_fails_after", 1e12):
+                return self.send_json(502, {"error": "bad gateway"})
             return self.send_json(200, {"total_usage": self.server.used.get(relay, 0) * 100})
         if self.path.endswith("/v1/models"):
             return self.send_json(200, {"data": [{"id": m} for m in PRICE]})
@@ -203,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
 
         events = [{"type": "message_start", "message": {"id": "msg_mock", "model": body["model"], "usage": {
             "input_tokens": n_in, "cache_creation_input_tokens": n_write, "cache_read_input_tokens": n_read, "output_tokens": 0}}}]
+        if "integers from 1" in q and text.count("\n") > how.get("break_above_lines", 1e12):
+            return self.send(200, b"", "text/event-stream")
         blocks = []
         if body.get("thinking"):
             blocks.append(({"type": "thinking", "thinking": "", "signature": ""},
@@ -236,11 +251,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def start(port=0):
     """Start in a background thread. Returns the server; its address is server.url."""
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    srv.daemon_threads = True
+    srv = Server(("127.0.0.1", port), Handler)
     srv.used, srv.cache, srv.count, srv.seen, srv.lock = {}, {}, {}, [], threading.Lock()
     srv.url = f"http://127.0.0.1:{srv.server_port}"
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
     return srv
 
 

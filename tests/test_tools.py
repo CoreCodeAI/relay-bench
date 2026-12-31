@@ -150,6 +150,20 @@ class RelayBench(Case):
     def test_no_usage_endpoint(self):
         self.assertStatus(self.bench("cachebill", "no_usage_endpoint")["no_usage_endpoint"], "bill", "none", "no_usage_endpoint")
 
+    def test_one_failed_usage_reading_is_not_other_spending(self):
+        c = self.bench("cachebill", "usage_drops_out")["usage_drops_out"]
+        self.assertStatus(c, "bill", "none", "no_usage_endpoint")
+
+    def test_charges_for_lost_answers_do_not_skew_the_rate(self):
+        c = self.bench("longout cache trunc", "breaks_off", "--sizes", "3000,4000,6000")["breaks_off"]
+        self.assertStatus(c, "longout_complete", "none", "incomplete")
+        self.assertStatus(c, "rate", "pass")
+        self.assertEqual(set(c["rate"]["values"]), {"cache", "trunc"})
+
+    def test_many_requests_at_once_all_arrive(self):
+        c = self.bench("speed", {n: "claude-opus-5-5" for n in ("good", "weak", "grows")}, "--concurrency", "32")
+        self.assertEqual({x["speed"]["values"]["parallel_ok"] for x in c.values()}, {32})
+
     def test_part_of_the_questions_is_not_scored(self):
         c = self.bench("iq", "good", "--questions", "Q1,Q2")["good"]
         self.assertStatus(c, "reasoning", "none", "too_few_samples")
