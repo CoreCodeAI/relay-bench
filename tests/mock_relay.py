@@ -1,16 +1,22 @@
-"""A pretend relay on 127.0.0.1 / 本机模拟中转站。没有上游，不花钱。
+"""A pretend relay / 本机模拟中转站。没有上游，不花钱。
 
 Each path prefix is one relay with its own behaviour, so one server can play several relays:
-    http://127.0.0.1:PORT/good    answers correctly and charges official prices
-    http://127.0.0.1:PORT/down    HTTP 503 for everything
-See BEHAVIOURS for the rest. Run this file to try the tools by hand:
+    /good    answers correctly and charges official prices
+    /down    HTTP 503 for everything
+See BEHAVIOURS for the rest.
+
+The tests connect to it inside the process (connect), without ports, so nothing else on the computer can
+make a request fail. Run this file to try the tools by hand against a real address on 127.0.0.1:
     python3 tests/mock_relay.py
 """
+import http.client
 import json
 import os
 import re
+import socket
 import sys
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -249,19 +255,43 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, d)
 
 
-def start(port=0):
-    """Start in a background thread. Returns the server; its address is server.url."""
-    srv = Server(("127.0.0.1", port), Handler)
-    srv.used, srv.cache, srv.count, srv.seen, srv.lock = {}, {}, {}, [], threading.Lock()
-    srv.url = f"http://127.0.0.1:{srv.server_port}"
-    threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
-    return srv
+class State:
+    """What the pretend relays remember: charges, caches, counters and the requests they received."""
+
+    def __init__(self):
+        self.used, self.cache, self.count, self.seen, self.lock = {}, {}, {}, [], threading.Lock()
+
+
+def connect():
+    """Send every urllib request in this process to a new set of pretend relays, over socket pairs.
+    The tools and the relay still speak real HTTP. Undo with urllib.request.install_opener(None)."""
+    state = State()
+
+    def serve(sock):
+        try:
+            Handler(sock, ("in-process", 0), state)
+        finally:
+            sock.close()
+
+    class Connection(http.client.HTTPConnection):
+        def connect(self):
+            self.sock, other = socket.socketpair()
+            self.sock.settimeout(self.timeout)
+            threading.Thread(target=serve, args=(other,), daemon=True).start()
+
+    class Local(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(Connection, req)
+    urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({}), Local))
+    state.url = "http://relay.test"
+    return state
 
 
 if __name__ == "__main__":
-    server = start(int(sys.argv[1]) if len(sys.argv) > 1 else 0)
-    print(f"Pretend relays at {server.url}/<name>, any key works. Names: {', '.join(BEHAVIOURS)}\nCtrl+C to stop.")
+    server = Server(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 0), Handler)
+    vars(server).update(vars(State()))
+    print(f"Pretend relays at http://127.0.0.1:{server.server_port}/<name>, any key works. Names: {', '.join(BEHAVIOURS)}\nCtrl+C to stop.", flush=True)
     try:
-        threading.Event().wait()
+        server.serve_forever()
     except KeyboardInterrupt:
-        server.shutdown()
+        pass
