@@ -219,7 +219,7 @@ CoreCode publishes checks of one group of Claude models on its own relay, with t
 | Data | Date and sample | Method | What it does not show |
 |---|---|---|---|
 | [Interface checks](https://corecode.live/docs/verify/signals/2026-12-24.json) | December 24, 2026: 6 models × 3 rounds = 18 rounds | Response format, cache write then read, and replay of a thinking block with its original and an altered signature | Which model answered. One day, one group of models |
-| [Model fingerprints](https://corecode.live/docs/verify/model-trace/latest.json) | Every 3 days; 12 runs listed from November 25 to December 28, 2026. Latest: 12 models × 3 rounds × 3 answers | [ModelTrace](https://github.com/xqy2006/ModelTrace) compares the numbers a model picks with stored fingerprints | Anything about models without a stored fingerprint, 3 of the 12 in the latest run |
+| [Model fingerprints](https://corecode.live/docs/verify/model-trace/latest.json) | Every 3 days from October 28 to December 31, 2026, then stopped; 13 runs listed since November 25. Last run: 12 models × 3 rounds × 3 answers | [ModelTrace](https://github.com/xqy2006/ModelTrace) compares the numbers a model picks with stored fingerprints | Anything about models without a stored fingerprint, 3 of the 12 in the last run |
 | [Missing-fingerprint control](https://corecode.live/docs/verify/absent-model/2026-12-25.json) | December 25, 2026: published rounds from November 25 to December 22, scored again | Remove one model's fingerprint and score its answers again | A pass or fail for any relay. It measures the method's error |
 
 In the interface checks, all 18 rounds read the cache back, accepted the original thinking block and refused the altered one. In the control, removing the Claude Opus 5.5 fingerprint cut its average "is Claude" probability from 99.8% to 11.5% over 30 rounds, so a low score for a model without a fingerprint is not evidence of a fake.
@@ -232,7 +232,7 @@ Use the "Cite this repository" button on GitHub, or [CITATION.cff](CITATION.cff)
 
 > CoreCode. *relay-bench* [computer software]. https://github.com/CoreCodeAI/relay-bench, commit `<hash>`.
 
-When you publish results, include the date, the model ID, the command, the number of runs and any failed requests. For the measurements above, link to the dated JSON file and name CoreCode as the source. `latest.json` changes with every run; its `run` field gives the dated file.
+When you publish results, include the date, the model ID, the command, the number of runs and any failed requests. For the measurements above, link to the dated JSON file and name CoreCode as the source. `latest.json` summarizes the last fingerprint run, on December 31, 2026; its `run` field gives the dated file.
 
 ## License
 
