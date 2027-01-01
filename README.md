@@ -8,8 +8,6 @@
 
 由 [CoreCode](https://corecode.live) 自研并开源。它对任何兼容 Anthropic Messages API 的中转都适用，包括 CoreCode 自己。不跑脚本、手动确认上游是不是 Anthropic 的方法见 [corecode.live/docs/verify](https://corecode.live/docs/verify/)。
 
-用它测 CoreCode 自己，请求走到能把缓存真正保留 1 小时的上游时，「缓存写按写入价计费」会得 ❌：对没有指定缓存时长的流式请求，CoreCode 会使用 1 小时缓存，写入是输入价的 2 倍，而不是 1.25 倍（见 [缓存时长](https://corecode.live/docs/cache/#ttl)）。我们 2027-01-01 自测一次（`claude-opus-5-5`），比值是 2.00。判定标准对所有站点一样。
-
 最省事的用法：
 
 ```bash
