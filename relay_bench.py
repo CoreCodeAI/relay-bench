@@ -378,6 +378,12 @@ def u_ctx(u):
     return (u.get("input_tokens", 0) or 0) + (u.get("cache_creation_input_tokens", 0) or 0) + (u.get("cache_read_input_tokens", 0) or 0)
 
 
+def write_ttl(u):
+    """站点上报这次缓存写入保留多久："5m"、"1h"、"5m+1h"；没有写入或没写明时是 None。"""
+    cc = u.get("cache_creation") or {}
+    return "+".join(t for t in ("5m", "1h") if cc.get(f"ephemeral_{t}_input_tokens")) or None
+
+
 def u_short(r):
     u = r["usage"]
     cc = u.get("cache_creation") or {}
@@ -445,6 +451,9 @@ LOW = {"effort": "low"}
 # =====================================================================
 # 测试 1：probe 基础探测
 # =====================================================================
+MINIMAL_LIMIT = 40     # 最小请求的输入 token 超过这个数，就判前面加了东西
+
+
 def t_probe(site, args):
     s, notes, detail = {}, [], {}
     st, j, _ = http_json(site, "GET", "/v1/models")
@@ -457,7 +466,7 @@ def t_probe(site, args):
     ok, base = done(r) and has_usage(r), u_ctx(r["usage"])
     s[T("最小请求", "Minimal request")] = T("成功", "succeeded") if done(r) else why(r)[1]
     s[T("最小请求输入 token", "Input tokens of the minimal request")] = "-" if not ok else \
-        T(f"{base}（偏高，正常约 13-15）", f"{base} (high; 13-15 is normal)") if base > 40 else T(f"{base}（正常约 13-15）", f"{base} (13-15 is normal)")
+        T(f"{base}（超过 {MINIMAL_LIMIT} 算异常）", f"{base} (above {MINIMAL_LIMIT} is out of range)")
     s[T("响应 model 字段", "model field in the response")] = str(r["model"])
     s[T("消息 ID", "Message ID")] = T("msg_ 格式", "msg_ format") if str(r["id"]).startswith("msg_") else str(r["id"])
     s[T("首字延迟", "Time to first token")] = f"{r['ttft_text']:.2f}s" if r["ttft_text"] else "-"
@@ -927,7 +936,7 @@ def t_cachebill(site, args):
         u = r["usage"]
         charge = (after - before) if (before is not None and after is not None) else None
         rows.append(dict(name=name, ok=done(r), status=r["status"], stop_reason=r["stop_reason"], ctx=u_ctx(u), input=u.get("input_tokens") or 0,
-                         write=u.get("cache_creation_input_tokens") or 0, read=u.get("cache_read_input_tokens") or 0,
+                         write=u.get("cache_creation_input_tokens") or 0, write_ttl=write_ttl(u), read=u.get("cache_read_input_tokens") or 0,
                          output=u.get("output_tokens") or 0, charge=charge, official=r["cost_official"],
                          mult=(charge / r["cost_official"]) if (charge is not None and r["cost_official"] > 1e-9) else None,
                          error=r["error"]))
@@ -1326,8 +1335,9 @@ def checks_probe(d, model, args):
     if not has_usage(r):
         return [none("hidden_prompt", label, "no_usage", T("响应里没有 usage", "the response has no usage"))]
     b = u_ctx(r["usage"])
-    return [item("hidden_prompt", label, FAIL if b > 40 else PASS, T(f"最小请求输入 {b} token（正常约 13–15）", f"{b} input tokens for a minimal request (13–15 is normal)"),
-                 "out_of_range" if b > 40 else None, input_tokens=b)]
+    return [item("hidden_prompt", label, FAIL if b > MINIMAL_LIMIT else PASS,
+                 T(f"最小请求输入 {b} token（超过 {MINIMAL_LIMIT} 判 ❌）", f"{b} input tokens for a minimal request (❌ above {MINIMAL_LIMIT})"),
+                 "out_of_range" if b > MINIMAL_LIMIT else None, input_tokens=b)]
 
 
 def checks_auth(d, model, args):
@@ -1481,16 +1491,20 @@ def checks_cachebill(d, model, args):
         out.append(item("bill_read", label, st, T(f"读/输入 = {x:.3f}，官方 {want:g}" + (f"，约为官方的 {x / want:.1f} 倍" if st == FAIL else "，低于官方" if st == WARN else ""),
                                                   f"read ÷ input = {x:.3f}, list price {want:g}" + (f"; about {x / want:.1f} times the list price" if st == FAIL else "; below the list price" if st == WARN else "")),
                         None if st == PASS else "out_of_range", ratio=round(x, 4), list_ratio=want))
-    label, x = T("缓存写按写入价计费", "Cache writes billed at the write price"), pr["write_over_input"]
+    label, x, ttl = T("缓存写按写入价计费", "Cache writes billed at the write price"), pr["write_over_input"], r1["write_ttl"]
+    told = {"5m": T("上报为 5 分钟写入", "reported as a 5-minute write"), "1h": T("上报为 1 小时写入", "reported as a 1-hour write"),
+            "5m+1h": T("上报为 5 分钟和 1 小时写入都有", "reported as both 5-minute and 1-hour writes"),
+            None: T("没有上报是 5 分钟还是 1 小时写入", "not reported as a 5-minute or 1-hour write")}[ttl]
     if x is None:
         out.append(none("bill_write", label, *missing(r0, r1)))
     elif not official:
-        out.append(none("bill_write", label, "unknown_model", T(f"写/输入 = {x:.2f}，不认识这个型号的官方价", f"write ÷ input = {x:.2f}; no list price on file for this model"), ratio=round(x, 4)))
+        out.append(none("bill_write", label, "unknown_model", T(f"写/输入 = {x:.2f}，{told}；不认识这个型号的官方价", f"write ÷ input = {x:.2f}, {told.en}; no list price on file for this model"), ratio=round(x, 4), reported_ttl=ttl))
     else:
-        want = official["cache_write_5m"] / official["input"]
+        want, hour = official["cache_write_5m"] / official["input"], official["cache_write_1h"] / official["input"]
         st = FAIL if x > want * 1.24 else WARN if x < want * 0.8 else PASS
-        out.append(item("bill_write", label, st, T(f"写/输入 = {x:.2f}，官方 {want:g}（1 小时缓存是 2）", f"write ÷ input = {x:.2f}, list price {want:g} (2 for 1-hour caching)"),
-                        None if st == PASS else "out_of_range", ratio=round(x, 4), list_ratio=want))
+        out.append(item("bill_write", label, st, T(f"写/输入 = {x:.2f}，{told}；官方 5 分钟 {want:g}，1 小时 {hour:g}",
+                                                   f"write ÷ input = {x:.2f}, {told.en}; list price {want:g} for 5 minutes, {hour:g} for 1 hour"),
+                        None if st == PASS else "out_of_range", ratio=round(x, 4), list_ratio=want, reported_ttl=ttl))
     label = T("不设缓存不额外收费", "No cache charges without caching")
     if not done(r0):
         out.append(none("bill_uncached", label, *why(r0)))

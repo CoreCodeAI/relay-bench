@@ -11,6 +11,8 @@ An API relay sits between you and Anthropic. You pay the relay, it forwards your
 
 **Who makes this:** [CoreCode](https://corecode.live) develops relay-bench and releases it under the MIT license. CoreCode also sells access to Claude through its own API relay, so we have a commercial interest in how relays are judged. The scripts contain no special handling for CoreCode, and you can run them against us like any other relay.
 
+On CoreCode's own relay, "Cache writes billed at the write price" gets ❌ when the request goes to an upstream that keeps a cache entry for a full hour. There, CoreCode uses the one-hour cache for streamed requests that don't set a duration, and a write costs twice the input price instead of 1.25 times ([details](https://corecode.live/docs/en/cache/#ttl)). In our own run on 2027-01-01 (`claude-opus-5-5`, one run) the ratio was 2.00. The limit is the same for every relay.
+
 ## Before you run it
 
 - **Use a separate key with a small spending limit.** The scripts send it only to the `base_url` you configure. Nothing is sent to CoreCode unless CoreCode is the relay you are testing.
@@ -88,7 +90,7 @@ A result is scored only when there is something to score. If requests fail, the 
 
 | Row in `verdict.md` | ID in `verdict.json` | How it is judged |
 |---|---|---|
-| No hidden system prompt | `hidden_prompt` | ❌ if a minimal request reports more than 40 input tokens; 13–15 is normal |
+| No hidden system prompt | `hidden_prompt` | ❌ if a minimal request reports more than 40 input tokens |
 | Knowledge of 2025 | `knowledge` | ✅ 4 of 4, ⚠️ 3, ❌ 2 or fewer. Only for models with a knowledge cutoff in 2026 or later |
 | Features | `features` | ⚠️ if the thinking signature, strict tools, structured output or images came back wrong |
 | Tokenizer count | `tokenizer` | ❌ if it differs from `fingerprint_ref`; no conclusion if that is not set |
@@ -100,7 +102,7 @@ A result is scored only when there is something to score. If requests fail, the 
 | No caching you did not ask for | `cache_uninvited` | ❌ if the uncached control reports cache writes or reads |
 | Caching works | `cache_hits` | ⚠️ if system (A), user-message (B) or multi-turn (D) caching never hits |
 | Cache reads billed at the cache price | `bill_read` | Read price ÷ input price, against the list price of the model you test: ✅ 0.5 to 1.8 times it, ❌ above, ⚠️ below |
-| Cache writes billed at the write price | `bill_write` | Write price ÷ input price: ✅ 1.0–1.55, ❌ above, ⚠️ below. List price is 1.25 for 5 minutes and 2.0 for 1 hour, so a relay that upgrades you to 1-hour caching gets ❌ |
+| Cache writes billed at the write price | `bill_write` | Write price ÷ input price: ✅ 1.0–1.55, ❌ above, ⚠️ below. List price is 1.25 for 5 minutes and 2.0 for 1 hour, so a relay that upgrades you to 1-hour caching gets ❌. The row also gives the duration the relay reported |
 | No cache charges without caching | `bill_uncached` | ❌ if the uncached request reports cache writes or reads |
 | Reported cache reads match the text sent | `bill_reported` | ⚠️ above 1.5 times |
 | Cache billing | `bill` | Shown when the test was skipped or other spending disturbed it; no conclusion |
@@ -228,9 +230,9 @@ The [verification page](https://corecode.live/docs/en/verify/) explains each met
 
 ## Citing
 
-Use the "Cite this repository" button on GitHub, or [CITATION.cff](CITATION.cff). There is no release yet, so include the commit you ran:
+Use the "Cite this repository" button on GitHub, or [CITATION.cff](CITATION.cff). Name the version you ran, or the commit if it is not a release:
 
-> CoreCode. *relay-bench* [computer software]. https://github.com/CoreCodeAI/relay-bench, commit `<hash>`.
+> CoreCode. *relay-bench* (v0.1.0) [computer software]. https://github.com/CoreCodeAI/relay-bench
 
 When you publish results, include the date, the model ID, the command, the number of runs and any failed requests. For the measurements above, link to the dated JSON file and name CoreCode as the source. `latest.json` summarizes the last fingerprint run, on December 31, 2026; its `run` field gives the dated file.
 

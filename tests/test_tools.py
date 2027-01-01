@@ -140,6 +140,27 @@ class RelayBench(Case):
             self.assertStatus(c["writes_double"], "bill_read", "pass")
             self.assertStatus(c["writes_double"], "bill_write", "fail", "out_of_range")
 
+    def test_the_reported_write_duration_is_shown_and_does_not_change_the_limit(self):
+        cases = {"good": ("pass", "5m", "reported as a 5-minute write"), "writes_double": ("fail", "5m", "reported as a 5-minute write"),
+                 "writes_1h": ("fail", "1h", "reported as a 1-hour write"), "ttl_unstated": ("pass", None, "not reported as a 5-minute or 1-hour write")}
+        for lang in ("en", "zh"):
+            c = self.bench("cachebill", dict.fromkeys(cases, "claude-opus-5-5"), "--lang", lang)
+            rows = [x for x in self.read("verdict.md").splitlines() if "list price 1.25 for 5 minutes, 2 for 1 hour" in x or "官方 5 分钟 1.25，1 小时 2" in x]
+            self.assertEqual(len(rows), 1, self.read("verdict.md"))
+            for name, (status, ttl, words) in cases.items():
+                self.assertStatus(c[name], "bill_write", status, "out_of_range" if status == "fail" else None)
+                self.assertEqual(c[name]["bill_write"]["values"]["reported_ttl"], ttl)
+                if lang == "en":
+                    self.assertIn(words, rows[0])
+
+    def test_minimal_request_names_only_the_limit(self):
+        for size, status in ((rb.MINIMAL_LIMIT, "pass"), (rb.MINIMAL_LIMIT + 1, "fail")):
+            r = dict(ok=True, stop_reason="end_turn", usage=dict(input_tokens=size))
+            (row,) = rb.checks_probe(dict(minimal=r), "claude-opus-5-5", None)
+            self.assertEqual((row["status"], row["values"]["input_tokens"]), (status, size))
+            self.assertIn("above 40", row["note"].en)
+            self.assertNotIn("normal", row["note"].en)
+
     def test_unknown_model_gets_no_billing_conclusion(self):
         c = self.bench("cachebill", {"good": "claude-next-9"})["good"]
         self.assertStatus(c, "bill_read", "none", "unknown_model")

@@ -40,7 +40,9 @@ BEHAVIOURS = {
     "auto_cache": dict(cache_everything=True),
     "never_caches": dict(never_caches=True),
     "reads_at_input_price": dict(read_price="input"),
-    "writes_double": dict(write_times=2.0),
+    "writes_double": dict(write_times=2.0),            # says 5 minutes, charges the 1-hour price
+    "writes_1h": dict(write_times=2.0, write_ttl="1h"),   # turns every cache write into a 1-hour one, and says so
+    "ttl_unstated": dict(write_ttl=None),
     "flat_effort": dict(flat_effort=True),
     "grows": dict(input_per_output=1),                 # input tokens grow with the output
     "no_usage_endpoint": dict(no_usage_endpoint=True),
@@ -220,8 +222,11 @@ class Handler(BaseHTTPRequestHandler):
         with srv.lock:
             srv.used[relay] = srv.used.get(relay, 0) + (n_in * p_in + n_write * p_in * how.get("write_times", 1.25) + n_read * p_read + n_out * p_in * 5) / 1e6
 
-        events = [{"type": "message_start", "message": {"id": "msg_mock", "model": body["model"], "usage": {
-            "input_tokens": n_in, "cache_creation_input_tokens": n_write, "cache_read_input_tokens": n_read, "output_tokens": 0}}}]
+        usage = {"input_tokens": n_in, "cache_creation_input_tokens": n_write, "cache_read_input_tokens": n_read, "output_tokens": 0}
+        ttl = how.get("write_ttl", "5m")
+        if ttl:
+            usage["cache_creation"] = {f"ephemeral_{t}_input_tokens": n_write if t == ttl else 0 for t in ("5m", "1h")}
+        events = [{"type": "message_start", "message": {"id": "msg_mock", "model": body["model"], "usage": usage}}]
         if "integers from 1" in q and text.count("\n") > how.get("break_above_lines", 1e12):
             return self.send(200, b"", "text/event-stream")
         blocks = []
