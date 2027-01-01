@@ -11,8 +11,6 @@ An API relay sits between you and Anthropic. You pay the relay, it forwards your
 
 **Who makes this:** [CoreCode](https://corecode.live) develops relay-bench and releases it under the MIT license. CoreCode also sells access to Claude through its own API relay, so we have a commercial interest in how relays are judged. The scripts contain no special handling for CoreCode, and you can run them against us like any other relay.
 
-On CoreCode's own relay, "Cache writes billed at the write price" gets ❌ when the request goes to an upstream that keeps a cache entry for a full hour. There, CoreCode uses the one-hour cache for streamed requests that don't set a duration, and a write costs twice the input price instead of 1.25 times ([details](https://corecode.live/docs/en/cache/#ttl)). In our own run on 2027-01-01 (`claude-opus-5-5`, one run) the ratio was 2.00. The limit is the same for every relay.
-
 ## Before you run it
 
 - **Use a separate key with a small spending limit.** The scripts send it only to the `base_url` you configure. Nothing is sent to CoreCode unless CoreCode is the relay you are testing.
@@ -214,27 +212,13 @@ python3 -m unittest discover tests
 
 The tests start a pretend relay on your machine. They use no network, cost nothing and take a few seconds. They check that an honest relay passes, that relays with a known problem (a cut prompt, reads billed at the input price, a hidden prompt and others) are caught, and that failures and rejections give no conclusion. To try the scripts by hand, run `python3 tests/mock_relay.py` and put the address it prints in `config.json`.
 
-## Published measurements
-
-CoreCode publishes checks of one group of Claude models on its own relay, with the raw data. **They were not made with relay-bench**, and they are a vendor's tests of its own service, not an independent audit or a comparison of relays.
-
-| Data | Date and sample | Method | What it does not show |
-|---|---|---|---|
-| [Interface checks](https://corecode.live/docs/verify/signals/2026-12-24.json) | December 24, 2026: 6 models × 3 rounds = 18 rounds | Response format, cache write then read, and replay of a thinking block with its original and an altered signature | Which model answered. One day, one group of models |
-| [Model fingerprints](https://corecode.live/docs/verify/model-trace/latest.json) | Every 3 days from October 28 to December 31, 2026, then stopped; 13 runs listed since November 25. Last run: 12 models × 3 rounds × 3 answers | [ModelTrace](https://github.com/xqy2006/ModelTrace) compares the numbers a model picks with stored fingerprints | Anything about models without a stored fingerprint, 3 of the 12 in the last run |
-| [Missing-fingerprint control](https://corecode.live/docs/verify/absent-model/2026-12-25.json) | December 25, 2026: published rounds from November 25 to December 22, scored again | Remove one model's fingerprint and score its answers again | A pass or fail for any relay. It measures the method's error |
-
-In the interface checks, all 18 rounds read the cache back, accepted the original thinking block and refused the altered one. In the control, removing the Claude Opus 5.5 fingerprint cut its average "is Claude" probability from 99.8% to 11.5% over 30 rounds, so a low score for a model without a fingerprint is not evidence of a fake.
-
-The [verification page](https://corecode.live/docs/en/verify/) explains each method and its limits, and shows how to run the interface checks by hand.
-
 ## Citing
 
 Use the "Cite this repository" button on GitHub, or [CITATION.cff](CITATION.cff). Name the version you ran, or the commit if it is not a release:
 
 > CoreCode. *relay-bench* (v0.1.0) [computer software]. https://github.com/CoreCodeAI/relay-bench
 
-When you publish results, include the date, the model ID, the command, the number of runs and any failed requests. For the measurements above, link to the dated JSON file and name CoreCode as the source. `latest.json` summarizes the last fingerprint run, on December 31, 2026; its `run` field gives the dated file.
+When you publish results, include the date, the model ID, the command, the number of runs and any failed requests.
 
 ## License
 
