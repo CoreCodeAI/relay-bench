@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use relay-bench, please cite it and name the version or commit you ran."
+type: software
+version: 0.1.0
+date-released: "2027-01-01"
+title: "relay-bench"
+abstract: "Command-line checks for Claude API relays: injected prompts, model substitution, prompt cache billing and long-context truncation. Developed by CoreCode, which also operates an API relay."
+authors:
+  - name: "CoreCode"
+    website: "https://corecode.live"
+repository-code: "https://github.com/CoreCodeAI/relay-bench"
+url: "https://github.com/CoreCodeAI/relay-bench"
+license: MIT
+keywords:
+  - claude
+  - api-relay
+  - model-verification
+  - prompt-caching
